@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Turret tracker</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;background:#111;color:#eee;font-family:system-ui,-apple-system,sans-serif;-webkit-user-select:none;user-select:none;overscroll-behavior:none}
+#wrap{position:relative;width:100%;background:#000;touch-action:none}
+video{display:block;width:100%;height:auto}
+canvas{position:absolute;left:0;top:0;width:100%;height:100%}
+#bar{display:flex;gap:8px;padding:8px}
+#bar button{flex:1}
+button{padding:14px 8px;font-size:16px;border:0;border-radius:10px;background:#2d2d2d;color:#fff;font-weight:600}
+button.on{background:#1f7a3a}
+button.stop{background:#c0392b}
+#status{padding:4px 10px;font-size:14px;color:#bbb;min-height:20px}
+#status b{color:#fff}
+.card{background:#1c1c1c;border-radius:12px;padding:10px 12px;margin:8px}
+label{display:flex;justify-content:space-between;align-items:center;font-size:15px;margin:6px 0;gap:10px}
+input[type=range]{flex:1}
+select,input[type=number]{font-size:16px;padding:6px;border-radius:8px;border:1px solid #444;background:#111;color:#eee}
+input[type=number]{width:80px;text-align:right}
+.muted{color:#999;font-size:13px}
+#aimMode.on{background:#b36b00}
+</style>
+</head><body>
+<div id="wrap"><video id="cam" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+<div id="status">Loading detector...</div>
+<div id="bar">
+  <button id="connect">Connect turret</button>
+  <button id="track" disabled>Track: OFF</button>
+  <button id="stop" class="stop">STOP</button>
+</div>
+
+<div class="card">
+  <label>Target <select id="cls"></select></label>
+  <p class="muted">Tap a box on the video to lock onto that one. Tap empty space to release the lock.</p>
+  <label>Aim speed (gain) <input id="kp" type="range" min="0.5" max="8" step="0.1"><b id="kpV"></b></label>
+  <label>Top speed (RPM) <input id="max" type="range" min="1" max="20" step="1"><b id="maxV"></b></label>
+  <label>Lead (s) <input id="lead" type="range" min="0" max="0.3" step="0.01"><b id="leadV"></b></label>
+  <label>Min confidence <input id="conf" type="range" min="0.2" max="0.8" step="0.05"><b id="confV"></b></label>
+</div>
+
+<div class="card">
+  <label>Camera width field of view (deg) <input id="fov" type="number" min="20" max="120" step="1"></label>
+  <label>Flip pan <input id="invX" type="checkbox"></label>
+  <label>Flip tilt <input id="invY" type="checkbox"></label>
+  <button id="aimMode" style="width:100%">Set aim point (then tap where the BBs land)</button>
+  <button id="aimReset" style="width:100%;margin-top:8px">Reset aim point to centre</button>
+  <p class="muted">This page only aims the turret. It cannot arm or fire. STOP here stops both axes and disarms.
+    The phone must be fixed to the tilt cradle so it moves with the gun.</p>
+</div>
+
+<script type="module">
+import {FilesetResolver, ObjectDetector} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/vision_bundle.mjs";
+
+const SVC  = "7a1e0001-5475-7272-6574-547261636b31";
+const AIM  = "7a1e0002-5475-7272-6574-547261636b31";
+const CTRL = "7a1e0003-5475-7272-6574-547261636b31";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite";
+const CLASSES = ["person","sports ball","bottle","cup","cat","dog","bird","teddy bear","frisbee","kite","car"];
+
+const $ = id => document.getElementById(id);
+const video = $('cam'), ov = $('ov'), g = ov.getContext('2d');
+
+// ---------- settings (remembered on this phone) ----------
+const DEF = {cls:"person", kp:2.5, max:6, lead:0.08, conf:0.4, fov:63, invX:false, invY:false, offX:0, offY:0};
+let S = {...DEF};
+try { Object.assign(S, JSON.parse(localStorage.getItem('trackerSettings') || '{}')); } catch(e) {}
+const save = () => { try { localStorage.setItem('trackerSettings', JSON.stringify(S)); } catch(e) {} };
+
+CLASSES.forEach(c => { const o = document.createElement('option'); o.value = o.textContent = c; $('cls').appendChild(o); });
+const bindRange = (id, fmt, onChange) => {
+  const el = $(id), out = $(id + 'V');
+  el.value = S[id]; if (out) out.textContent = fmt(S[id]);
+  el.addEventListener('input', () => { S[id] = parseFloat(el.value); if (out) out.textContent = fmt(S[id]); save(); });
+  if (onChange) el.addEventListener('change', onChange);
+};
+bindRange('kp', v => v.toFixed(1), () => sendCtrl('kp=' + S.kp));
+bindRange('max', v => v, () => sendCtrl('max=' + S.max));
+bindRange('lead', v => v.toFixed(2));
+bindRange('conf', v => v.toFixed(2));
+$('cls').value = S.cls; $('cls').onchange = () => { S.cls = $('cls').value; lock = null; save(); };
+$('fov').value = S.fov; $('fov').onchange = () => { S.fov = parseFloat($('fov').value) || DEF.fov; save(); };
+['invX','invY'].forEach(k => { $(k).checked = S[k]; $(k).onchange = () => { S[k] = $(k).checked; save(); }; });
+
+// ---------- status ----------
+let statusBase = '', fps = 0;
+function status(t) { statusBase = t; drawStatus(); }
+function drawStatus() {
+  $('status').innerHTML = `${statusBase} · <b>${fps.toFixed(0)} fps</b> · Turret: <b>${ble.connected ? 'connected' : 'not connected'}</b>`;
+}
+
+// ---------- Bluetooth ----------
+const ble = {dev:null, aim:null, ctrl:null, connected:false, busy:false};
+let tracking = false;
+
+async function connect() {
+  if (!navigator.bluetooth) { alert('No Bluetooth in this browser. Open this page in the Bluefy app.'); return; }
+  try {
+    let dev;
+    try { dev = await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}], optionalServices:[SVC]}); }
+    catch (e) { if (e.name === 'NotFoundError') throw e; dev = await navigator.bluetooth.requestDevice({filters:[{name:'Turret'}], optionalServices:[SVC]}); }
+    dev.addEventListener('gattserverdisconnected', onDisconnect);
+    const srv = await dev.gatt.connect();
+    const svc = await srv.getPrimaryService(SVC);
+    ble.aim = await svc.getCharacteristic(AIM);
+    ble.ctrl = await svc.getCharacteristic(CTRL);
+    ble.dev = dev; ble.connected = true;
+    $('connect').textContent = 'Connected'; $('connect').classList.add('on');
+    $('track').disabled = false;
+    await sendCtrl('kp=' + S.kp); await sendCtrl('max=' + S.max);
+  } catch (e) { alert('Could not connect: ' + e.message); }
+  drawStatus();
+}
+function onDisconnect() {
+  ble.connected = false; ble.aim = ble.ctrl = null;
+  setTracking(false, false);
+  $('connect').textContent = 'Reconnect turret'; $('connect').classList.remove('on');
+  $('track').disabled = true;
+  drawStatus();
+}
+async function sendCtrl(text) {
+  if (!ble.ctrl) return;
+  try { await ble.ctrl.writeValue(new TextEncoder().encode(text)); } catch (e) { console.warn(e); }
+}
+async function sendAim(xDeg, yDeg, valid) {
+  if (!ble.aim || ble.busy) return;
+  const b = new DataView(new ArrayBuffer(5));
+  b.setInt16(0, Math.round(Math.max(-327, Math.min(327, xDeg)) * 100), true);
+  b.setInt16(2, Math.round(Math.max(-327, Math.min(327, yDeg)) * 100), true);
+  b.setUint8(4, valid ? 1 : 0);
+  ble.busy = true;
+  try {
+    if (ble.aim.writeValueWithoutResponse) await ble.aim.writeValueWithoutResponse(b.buffer);
+    else await ble.aim.writeValue(b.buffer);
+  } catch (e) { console.warn(e); }
+  ble.busy = false;
+}
+function setTracking(on, send = true) {
+  tracking = on;
+  $('track').textContent = on ? 'Track: ON' : 'Track: OFF';
+  $('track').classList.toggle('on', on);
+  if (send) sendCtrl(on ? 'on' : 'off');
+}
+$('connect').onclick = connect;
+$('track').onclick = () => setTracking(!tracking);
+$('stop').onclick = () => { setTracking(false, false); sendCtrl('stop'); };
+document.addEventListener('visibilitychange', () => { if (document.hidden && tracking) setTracking(false); });
+
+// ---------- target filter (alpha-beta on the box centre, normalised 0..1) ----------
+let lock = null;          // {x, y, vx, vy, t, w, h, seen}
+const LOST_AFTER = 0.6;   // s without a matching box -> lock dropped
+
+function updateLock(cands, t) {
+  if (lock) {
+    const dt = Math.max(0.001, t - lock.t);
+    const px = lock.x + lock.vx * dt, py = lock.y + lock.vy * dt;
+    let best = null, bd = 1e9;
+    for (const c of cands) {
+      const d = Math.hypot(c.x - px, c.y - py);
+      const gate = 0.15 + 0.5 * Math.max(lock.w, lock.h);
+      if (d < gate && d < bd) { bd = d; best = c; }
+    }
+    if (best) {
+      const a = 0.6, b = 0.25;
+      const rx = best.x - px, ry = best.y - py;
+      lock.x = px + a * rx; lock.y = py + a * ry;
+      lock.vx += (b / dt) * rx; lock.vy += (b / dt) * ry;
+      const vmax = 3; lock.vx = Math.max(-vmax, Math.min(vmax, lock.vx)); lock.vy = Math.max(-vmax, Math.min(vmax, lock.vy));
+      lock.w = best.w; lock.h = best.h; lock.t = t; lock.seen = t;
+    } else if (t - lock.seen > LOST_AFTER) {
+      lock = null;
+    } else {
+      lock.x = px; lock.y = py; lock.t = t; lock.vx *= 0.9; lock.vy *= 0.9;   // coast briefly
+    }
+  }
+  if (!lock && cands.length) {
+    const c = cands.reduce((p, q) => q.score > p.score ? q : p);
+    lock = {x:c.x, y:c.y, vx:0, vy:0, t, w:c.w, h:c.h, seen:t};
+  }
+}
+
+// normalised image point -> degrees from the aim point (+x right, +y up)
+function toDeg(nx, ny) {
+  const W = video.videoWidth || 1, H = video.videoHeight || 1;
+  const tx = Math.tan(S.fov * Math.PI / 360), ty = tx * H / W;
+  const dx = Math.atan((nx - 0.5) * 2 * tx) * 180 / Math.PI;
+  const dy = Math.atan((0.5 - ny) * 2 * ty) * 180 / Math.PI;
+  return [dx - S.offX, dy - S.offY];
+}
+function fromDeg(dx, dy) {
+  const W = video.videoWidth || 1, H = video.videoHeight || 1;
+  const tx = Math.tan(S.fov * Math.PI / 360), ty = tx * H / W;
+  return [0.5 + Math.tan(dx * Math.PI / 180) / (2 * tx), 0.5 - Math.tan(dy * Math.PI / 180) / (2 * ty)];
+}
+
+// ---------- taps: lock a box, or place the aim point ----------
+let aimMode = false, lastCands = [];
+$('aimMode').onclick = () => { aimMode = !aimMode; $('aimMode').classList.toggle('on', aimMode); };
+$('aimReset').onclick = () => { S.offX = S.offY = 0; save(); };
+$('wrap').addEventListener('pointerdown', e => {
+  const r = ov.getBoundingClientRect();
+  const nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
+  if (aimMode) {
+    const o = S.offX, p = S.offY; S.offX = S.offY = 0;
+    const [dx, dy] = toDeg(nx, ny); S.offX = dx; S.offY = dy;
+    if (!isFinite(dx) || !isFinite(dy)) { S.offX = o; S.offY = p; }
+    aimMode = false; $('aimMode').classList.remove('on'); save();
+    return;
+  }
+  const hit = lastCands.filter(c => Math.abs(c.x - nx) < c.w / 2 && Math.abs(c.y - ny) < c.h / 2)
+                       .sort((a, b) => a.w * a.h - b.w * b.h)[0];
+  if (hit) {
+    if (hit.label !== S.cls) { S.cls = hit.label; $('cls').value = hit.label; save(); }
+    lock = {x:hit.x, y:hit.y, vx:0, vy:0, t:performance.now() / 1000, w:hit.w, h:hit.h, seen:performance.now() / 1000};
+  } else lock = null;
+});
+
+// ---------- drawing ----------
+function draw(dets) {
+  const W = ov.width, H = ov.height;
+  g.clearRect(0, 0, W, H);
+  g.lineWidth = Math.max(2, W / 320);
+  g.font = `${Math.round(W / 28)}px system-ui`;
+  for (const d of dets) {
+    g.strokeStyle = d.label === S.cls ? '#3a7bd5' : '#666';
+    g.strokeRect((d.x - d.w / 2) * W, (d.y - d.h / 2) * H, d.w * W, d.h * H);
+    g.fillStyle = g.strokeStyle;
+    g.fillText(`${d.label} ${(d.score * 100).toFixed(0)}%`, (d.x - d.w / 2) * W + 4, (d.y - d.h / 2) * H - 6);
+  }
+  if (lock) {
+    g.strokeStyle = tracking ? '#ff3b30' : '#ffcc00'; g.lineWidth *= 1.6;
+    g.strokeRect((lock.x - lock.w / 2) * W, (lock.y - lock.h / 2) * H, lock.w * W, lock.h * H);
+    g.beginPath(); g.arc(lock.x * W, lock.y * H, W / 80, 0, 7); g.stroke();
+  }
+  const [ax, ay] = fromDeg(S.offX, S.offY);          // aim point crosshair
+  g.strokeStyle = '#fff'; g.lineWidth = Math.max(2, W / 320);
+  const k = W / 30;
+  g.beginPath(); g.moveTo(ax * W - k, ay * H); g.lineTo(ax * W + k, ay * H); g.moveTo(ax * W, ay * H - k); g.lineTo(ax * W, ay * H + k); g.stroke();
+}
+
+// ---------- main loop ----------
+let detector = null, lastVideoTime = -1, lastSend = 0, frames = 0, fpsT = performance.now();
+let aimX = 0, aimY = 0, aimValid = false;
+
+function loop() {
+  const now = performance.now();
+  if (detector && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    if (ov.width !== video.videoWidth) { ov.width = video.videoWidth; ov.height = video.videoHeight; }
+    const W = video.videoWidth, H = video.videoHeight;
+    let res;
+    try { res = detector.detectForVideo(video, now); } catch (e) { console.warn(e); }
+    const dets = (res ? res.detections : []).map(d => {
+      const b = d.boundingBox, c = d.categories[0];
+      return {x:(b.originX + b.width / 2) / W, y:(b.originY + b.height / 2) / H, w:b.width / W, h:b.height / H,
+              label:c.categoryName, score:c.score};
+    }).filter(d => d.score >= S.conf);
+    lastCands = dets;
+    const t = now / 1000;
+    updateLock(dets.filter(d => d.label === S.cls), t);
+    if (lock && t - lock.seen < 0.25) {
+      const [dx, dy] = toDeg(lock.x + lock.vx * S.lead, lock.y + lock.vy * S.lead);
+      aimX = S.invX ? -dx : dx; aimY = S.invY ? -dy : dy; aimValid = isFinite(aimX) && isFinite(aimY);
+    } else aimValid = false;
+    draw(dets);
+    frames++;
+    if (now - fpsT > 1000) { fps = frames * 1000 / (now - fpsT); frames = 0; fpsT = now; drawStatus(); }
+  }
+  if (ble.connected && now - lastSend >= 50) {       // 20 aim messages a second keep the turret's watchdog happy
+    lastSend = now;
+    sendAim(aimX, aimY, tracking && aimValid);
+  }
+  requestAnimationFrame(loop);
+}
+
+async function start() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio:false,
+      video:{facingMode:{ideal:'environment'}, width:{ideal:640}, height:{ideal:480}}});
+    video.srcObject = stream;
+    await video.play();
+  } catch (e) { status('Camera blocked: ' + e.message); return; }
+  status('Loading detector...');
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0/wasm");
+  const opts = d => ({baseOptions:{modelAssetPath:MODEL, delegate:d}, runningMode:'VIDEO', scoreThreshold:0.2, maxResults:8});
+  try { detector = await ObjectDetector.createFromOptions(files, opts('GPU')); status('Detector ready (GPU)'); }
+  catch (e) { detector = await ObjectDetector.createFromOptions(files, opts('CPU')); status('Detector ready (CPU)'); }
+  requestAnimationFrame(loop);
+}
+start().catch(e => status('Error: ' + e.message));
+</script>
+</body></html>
